@@ -1,0 +1,4 @@
+# Run artifacts (regenerable at any time)
+out/
+# NetMHCpan raw output is large; only the expected/bound_peptides.tsv summary is kept
+out/binding/

@@ -1,0 +1,20 @@
+# ============ docker/ ============
+# Build and run artifacts of the containerized pipeline. Paths are anchored so a
+# directory with the same name elsewhere in the repo is not swept in.
+
+# Stage outputs and logs written by scripts/run_stage.sh
+/docker/work/
+/docker/**/*.log
+
+# buildx CLI config and buildkit state created by buildx-build.sh / build-r.sh,
+# plus the local registry cache build-r.sh starts
+/docker/.docker-cli/
+/docker/buildkit/
+
+# Downloaded third-party archives and reference data. Untracked on purpose: they
+# are several gigabytes and are supplied at build time through TOOLS_DIR/data.
+/docker/refs/
+
+# ============ examples/ ============
+# Run artifacts (reproducible at any time by re-running)
+/examples/*/out/

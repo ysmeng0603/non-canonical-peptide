@@ -1,0 +1,33 @@
+# py3 environment: main toolchain of the paper's workflow
+# Build: mamba env create -f envs/env_py3.yaml
+name: py3
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  # ---- base ----
+  - python=3.10
+  - pip
+  - biopython            # required by CPC2 (requirements.txt: biopython, numpy)
+  - 'setuptools<81'      # CPC2's __init__.py uses pkg_resources, which setuptools>=81 removed
+
+  # ---- alignment / processing ----
+  - star=2.7.10b          # the version used in the paper; do not upgrade
+  - bowtie2
+  - bwa
+  - samtools
+  - bedtools
+  - subread               # featureCounts
+  - stringtie
+  - gffcompare
+  - gffread
+
+  # ---- sequencing ----
+  - sra-tools             # the paper reports 2.11.0, but bioconda 2.11 conflicts with the current zlib, so 3.x is used
+  - fastqc=0.11.9
+  - fastp=0.23.2
+  - multiqc=1.13
+
+  # ---- misc ----
+  - blast
+  - arcas-hla            # bioconda package name uses a hyphen (0.6.0); not on PyPI

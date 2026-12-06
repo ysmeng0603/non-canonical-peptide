@@ -1,0 +1,15 @@
+# buildkitd configuration
+# Note: buildx's docker-container driver keeps its state in a docker volume (under
+#       /var/lib/docker, i.e. the root disk),
+#       so the GC policy below caps the cache and keeps the root disk from filling up.
+[worker.oci]
+  max-parallelism = 2
+
+[worker.oci.gcpolicy]
+  keepDuration = "168h"
+  keepBytes = "60GB"
+
+# Docker Hub is unreachable from this host, so derived images travel through a local registry
+[registry."127.0.0.1:5000"]
+  http = true
+  insecure = true

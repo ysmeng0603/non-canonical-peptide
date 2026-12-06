@@ -1,0 +1,14 @@
+# py27 environment: rMATS 4.0.2 (bioconda only ships a py27 build)
+# Build: mamba env create -f envs/env_py27.yaml
+name: py27
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - python=2.7
+  - pip
+
+  # rMATS 4.0.2 is only available as a py27 build on bioconda (4.1+ has py3).
+  # The paper reports 4.0.1; 4.0.2 is the closest usable version, and rMATS
+  # input/output does not depend on the Python version.
+  - rmats=4.0.2

@@ -1,0 +1,10 @@
+step	value
+transcripts	685
+orfs	9723
+cpat_coding	69
+cpc2_coding	56
+coding_transcripts	49
+coding_orfs	1204
+peptides	78368
+bound_pairs	14135
+bound_unique_peptides	10553
