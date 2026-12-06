@@ -1,0 +1,27 @@
+# Build-context excludes (avoid packing TB-scale reference data / intermediates for buildkit)
+# Note: the Dockerfile COPYs exactly these paths (e.g. refs/models/v0.3.5.tar.gz),
+# so refs/ must not be excluded as a whole: only its large subdirectories are excluded, and
+# individual files that need to be COPYed stay readable.
+refs/genome/
+refs/annotation/
+refs/star_index/
+refs/circ_db/
+# Derived circRNA indexes (bowtie2/bwa), rebuilt on demand; several GB each
+refs/circ_index/
+refs/trust4/
+refs/uniprot/
+refs/incoming/
+refs/non-canonical-peptide/
+# Note: the following are COPYed by the Dockerfile and must not be excluded:
+#   refs/models/v0.3.5.tar.gz (JCAST), ORFfinder/, CPC2/, circRNA_finder/,
+#   cpat-3.0.5.zip, IRESfinder/, find_circ-v1.2.zip, CIRI_v2.0.6.zip
+refs/models/jcast/
+refs/models/TABR-BERT/
+refs/models/IRESfinder/.git/
+
+work/
+data/
+runs/
+buildkit/
+.docker-cli/
+.envs/

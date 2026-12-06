@@ -1,0 +1,109 @@
+# Container orchestration for the paper's workflow
+#
+# Usage:
+#   export REF_ROOT=$PWD/refs            # reference data (mounted read-only)
+#   export DATA_ROOT=/home/lcc/link/data/ncpeak/data   # raw reads / MS (mounted read-only)
+#   export WORK_ROOT=$PWD/work           # intermediate files (writable)
+#   docker compose run --rm stage1
+#
+# Notes:
+#   - Restricted software (netMHCpan/netChop) appears only as a read-only volume in
+#     stage3 and never enters the image
+#   - The upstream scripts hard-code many relative paths (./software ./reference
+#     ./circpeptide4 ...),
+#     so the work directory is always mounted at /work and symlinked in the entrypoint
+#     (see scripts/setup_links.sh)
+#   - The three conda environments are switched via wrapper scripts so the default PATH
+#     stays clean
+
+name: ncpeak
+
+x-common: &common
+  image: ${NCPEAK_IMAGE:-ncpeak/r:0.8}
+  working_dir: /work
+  environment:
+    - REF_ROOT=/refs
+    - DATA_ROOT=/data
+    - WORK_ROOT=/work
+    - SOFTWARE_ROOT=/opt/software
+    - OMP_NUM_THREADS=${NCPEAK_THREADS:-10}
+  volumes:
+    - type: bind
+      source: ${REF_ROOT:?set REF_ROOT to docker/refs}
+      target: /refs
+      read_only: true
+    - type: bind
+      source: ${DATA_ROOT:-./data}
+      target: /data
+      read_only: true
+    - type: bind
+      source: ${WORK_ROOT:-./work}
+      target: /work
+    # Upstream code, mounted read-only (the ./software in those scripts lives elsewhere;
+    # see setup_links.sh)
+    - type: bind
+      source: ${REF_ROOT:?set REF_ROOT to docker/refs}/non-canonical-peptide
+      target: /opt/upstream
+      read_only: true
+  ulimits:
+    nofile:
+      soft: 6666
+      hard: 6666
+  stdin_open: true
+  tty: true
+
+services:
+  # 0. Interactive shell: for exploration and debugging
+  shell:
+    <<: *common
+    entrypoint: ["/bin/bash"]
+    command: ["-l"]
+
+  # 1. Transcriptome identification: rMATS / the four circRNA tools / stringtie+gffcompare / featureCounts
+  stage1:
+    <<: *common
+    command: ["stage1", "transcriptome"]
+
+  # 2. ORF prediction: JCAST / CPAT / CPC2 / ORFfinder / IRESfinder
+  stage2:
+    <<: *common
+    command: ["stage2", "orf"]
+
+  # 3. HLA-I binding prediction: arcasHLA + netMHCpan (restricted software, mounted read-only)
+  stage3:
+    <<: *common
+    command: ["stage3", "hla"]
+    volumes:
+      - type: bind
+        source: ${REF_ROOT:?}/non-canonical-peptide
+        target: /opt/upstream
+        read_only: true
+      - type: bind
+        source: ${REF_ROOT:?}/tools-restricted/netMHCpan-4.1
+        target: /opt/software/netMHCpan-4.1
+        read_only: true
+
+  # 4. Mass-spec integration and sequence attribution (MaxQuant is not run at this stage;
+  #    only the results are integrated)
+  stage4:
+    <<: *common
+    command: ["stage4", "ms"]
+
+  # 5. Antigen processing + TCR (NetChop CLI / DeepTAP / TABR-BERT)
+  stage5:
+    <<: *common
+    command: ["stage5", "pmt"]
+    volumes:
+      - type: bind
+        source: ${REF_ROOT:?}/non-canonical-peptide
+        target: /opt/upstream
+        read_only: true
+      - type: bind
+        source: ${REF_ROOT:?}/tools-restricted/netchop-3.1
+        target: /opt/software/netchop-3.1
+        read_only: true
+
+  # Verification: runs only the anchor assertions, not the pipeline
+  verify:
+    <<: *common
+    command: ["verify", "/work"]

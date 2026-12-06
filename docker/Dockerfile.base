@@ -1,0 +1,358 @@
+# syntax=docker.m.daocloud.io/docker/dockerfile:1.7
+# Base image: build all three runtimes (py3 / py27 / r41) at once from conda env files
+# Build: cd docker && ./buildx-build.sh -f Dockerfile.base -t ncpeak/base:0.2 .
+#
+# Design notes:
+#   - All environment declarations live in envs/*.yaml; the Dockerfile only calls
+#     them, so changing an environment never touches the Dockerfile
+#   - py27 is a spare (CPC2 upstream needs py2.7, but the packaged version used here
+#     needs py3, so py27 is currently unused); r41 pins r-base=4.1.* (DESeq2 1.34.0)
+#   - Restricted software (NetMHCpan / NetChop / MaxQuant) never enters the image;
+#     it is mounted as a read-only volume at run time
+#   - Mainland-China networks: apt uses the Aliyun mirror; Docker Hub goes through
+#     the docker.m.daocloud.io mirror
+#   - Third-party archives that are not tracked in git are pulled in through build
+#     args, each with a default under refs/tools/. They are resolved relative to the
+#     build context (docker/), so a plain build with no arguments works as long as the
+#     archives sit in their default place. Point an arg at another location when they
+#     do not, e.g.
+#       docker buildx build --build-arg CPAT_ZIP=deps/cpat-3.0.5.zip ...
+#     (paths outside the build context are not allowed; copy or bind them under docker/)
+
+ARG BASE_IMAGE=docker.m.daocloud.io/library/ubuntu:24.04
+FROM ${BASE_IMAGE}
+
+LABEL org.opencontainers.image.title="RA non-canonical peptide workflow (base)"
+LABEL org.opencontainers.image.description="py3 + py27 + R4.1 (DESeq2 1.34) via declarative conda envs"
+LABEL org.opencontainers.image.source="https://github.com/ysmeng0603/non-canonical-peptide"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    TZ=Asia/Shanghai
+
+# ---------- System-level dependencies ----------
+# The official Ubuntu image ships without CA certificates. Install them over an http
+# mirror with verification disabled, then switch back to https.
+RUN set -eux; \
+    sed -i -E 's|https?://[a-z0-9.-]+/ubuntu|http://mirrors.aliyun.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources; \
+    mkdir -p /etc/apt/apt.conf.d; \
+    printf '%s\n' 'Acquire::https::Verify-Peer "false";' 'Acquire::https::Verify-Host "false";' > /etc/apt/apt.conf.d/99insecure-https; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates; \
+    update-ca-certificates; \
+    sed -i -E 's|https?://[a-z0-9.-]+/ubuntu|https://mirrors.aliyun.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources; \
+    rm -f /etc/apt/apt.conf.d/99insecure-https; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      ca-certificates curl wget git unzip zip zstd rsync \
+      build-essential cmake pkg-config autoconf automake libtool \
+      bzip2 gzip xz-utils file less vim-tiny procps tree \
+      perl libjson-perl libdbd-sqlite3-perl \
+      openjdk-8-jre-headless java-common \
+      zlib1g-dev libbz2-dev liblzma-dev libcurl4-openssl-dev libssl-dev libncurses-dev \
+      libdw1 libelf1 \
+      libuv1-dev libgit2-dev libfreetype6-dev libpng-dev libtiff-dev libjpeg-dev \
+      libxml2-dev libfontconfig1-dev libharfbuzz-dev libfribidi-dev \
+      fonts-dejavu-core; \
+    rm -rf /var/lib/apt/lists/*
+
+ENV PATH=/opt/conda/envs/py3/bin:/opt/conda/bin:${PATH} \
+    CONDA_DIR=/opt/conda \
+    PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
+    PIP_TRUSTED_HOST=mirrors.aliyun.com
+
+# ---------- Miniforge (host env, only used to manage conda envs) ----------
+ARG MINIFORGE_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/github-release/conda-forge/miniforge/LatestRelease/Miniforge3-Linux-x86_64.sh
+ARG MINIFORGE_URL=https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh
+
+RUN set -eux; \
+    mkdir -p /opt/envs; \
+    curl -fsSL --retry 3 -o /tmp/miniforge.sh "${MINIFORGE_MIRROR}" \
+      || curl -fsSL --retry 3 -o /tmp/miniforge.sh "${MINIFORGE_URL}"; \
+    bash /tmp/miniforge.sh -b -p "${CONDA_DIR}"; \
+    rm -f /tmp/miniforge.sh; \
+    "${CONDA_DIR}/bin/conda" config --system --set channel_priority strict; \
+    "${CONDA_DIR}/bin/conda" config --system --add channels conda-forge; \
+    "${CONDA_DIR}/bin/conda" config --system --add channels bioconda; \
+    "${CONDA_DIR}/bin/conda" clean -afy
+
+# ---------- Three environments, built at once from envs/*.yaml ----------
+# Note: create environments with mamba (fast); any later operation that *modifies an
+# existing* environment uses conda,
+#       otherwise mamba's aggressive solver silently upgrades things like r-base
+#       (this happened before: 4.1.3 -> 4.5.3).
+COPY envs/ /opt/conda-envs/
+RUN set -eux; \
+    "${CONDA_DIR}/bin/mamba" env create -f /opt/conda-envs/env_py3.yaml; \
+    "${CONDA_DIR}/bin/mamba" env create -f /opt/conda-envs/env_py27.yaml; \
+    "${CONDA_DIR}/bin/mamba" env create -f /opt/conda-envs/env_r41.yaml; \
+    "${CONDA_DIR}/bin/conda" clean -afy
+
+# Note: do not mv. The wrapper scripts inside a conda env hard-code absolute paths
+#       (R/Rscript report ". cannot open /opt/conda/envs/r41/lib/R/etc/ldpaths"),
+#       so keep the standard conda layout /opt/conda/envs/<name>.
+RUN set -eux; \
+    ls -d "${CONDA_DIR}"/envs/*
+
+# ---------- rMATS reinstall layer ----------
+# History: rmats=4.0.2 from env_py27.yaml linked successfully in the previous build (#11),
+#   but a later failed build rolled that layer back, so base:0.2 has neither rmats.py
+#   nor a conda-meta record for it.
+# Reinstall it separately here so the cached #11 layer is reused and the 53-minute
+# environment layer does not have to run again.
+# Note: rmats is not a Python module (`import rmats` always fails); the entry point is
+#   py27/bin/rmats.py,
+#   and it self-reports v3.1.0 (a bioconda rMATS 4.0.2 packaging leftover); trust the
+#   conda package version instead.
+RUN set -eux; \
+    if [ ! -x "${CONDA_DIR}/envs/py27/bin/rmats.py" ]; then \
+      "${CONDA_DIR}/bin/mamba" install -y -p "${CONDA_DIR}/envs/py27" \
+        -c conda-forge -c bioconda rmats=4.0.2; \
+      "${CONDA_DIR}/bin/conda" clean -afy; \
+    fi; \
+    test -x "${CONDA_DIR}/envs/py27/bin/rmats.py"; \
+    ls "${CONDA_DIR}/envs/py27/conda-meta/" | grep -q '^rmats-4\.0\.2' ; \
+    echo "rMATS reinstall OK"
+
+# ---------- JCAST (stage2 alternative splicing -> protein sequences, paper v0.3.5) ----------
+# Copying the source from outside the refs volume would break the build cache, so the
+# tarball inside the refs volume is injected via --mount,
+# avoiding a 60 MB package in the build context. A missing tarball fails the build
+# (it is required by stage2).
+# ---------- Where the third-party archives are looked up ----------
+# Every COPY below is relative to TOOLS_DIR, so the whole directory of downloaded
+# tools can be moved with a single --build-arg instead of nine:
+#   ./buildx-build.sh --build-arg TOOLS_DIR=vendor/models
+# It must sit inside the build context (docker/); a path outside it cannot be copied,
+# and buildx does not follow symlinks. Overriding one *_ZIP/_LOCAL arg still wins.
+ARG TOOLS_DIR=refs/tools
+ARG JCAST_TARBALL=${TOOLS_DIR}/v0.3.5.tar.gz
+COPY ${JCAST_TARBALL} /tmp/jcast.tar.gz
+RUN set -eux; \
+    "${CONDA_DIR}/envs/py3/bin/pip" install --no-cache-dir /tmp/jcast.tar.gz; \
+    rm -f /tmp/jcast.tar.gz; \
+    "${CONDA_DIR}/envs/py3/bin/python" -c 'import jcast; print("JCAST", getattr(jcast, "__version__", "?"))'; \
+    test -x "${CONDA_DIR}/envs/py3/bin/jcast"; \
+    echo "JCAST installed OK"
+
+# JCAST's setup.py declares only some of its dependencies; these three turned out to be
+# missing as well (upstream requirements.txt does not list them completely either):
+#   scikit-learn (used directly by model.py), pyfaidx (reads the genome FASTA), biopython
+# The build must really import them once, otherwise it "succeeds" and only breaks at
+# run time.
+RUN set -eux; \
+    "${CONDA_DIR}/envs/py3/bin/pip" install --no-cache-dir "scikit-learn>=1.0" pyfaidx biopython; \
+    "${CONDA_DIR}/envs/py3/bin/python" -c 'import sklearn, pyfaidx, Bio; print("JCAST deps OK")'; \
+    "${CONDA_DIR}/envs/py3/bin/jcast" --help > /dev/null; \
+    echo "JCAST CLI runs OK"
+
+# ---------- JCAST offline mode: canonical decided from the GTF, no UniProt API ----------
+# Measured problem: by default JCAST calls the UniProt API live for **every junction**
+#   (params.use_gtf_only=False);
+#   the 29,128 junctions in this dataset took ~2.2 s each, i.e. about 18 hours for a
+#   full run, and it depends heavily on an external service.
+# JCAST has its own use_gtf_only switch (branch at sequences.py:311) that decides
+#   canonical from the longest CDS in the GTF,
+#   fully offline. The cost: canonical selection may differ from manually curated UniProt
+#   records (see the comment in params.py),
+#   and this difference should be stated in the report. Switch back to online mode for a
+#   formal reproduction with the full sample set.
+RUN set -eux; \
+    P="${CONDA_DIR}/envs/py3/lib/python3.10/site-packages/jcast/params.py"; \
+    sed -i 's/^use_gtf_only = False/use_gtf_only = True/' "$P"; \
+    grep -n '^use_gtf_only' "$P"; \
+    grep -q '^use_gtf_only = True' "$P" || { echo "[ERR] failed to rewrite use_gtf_only"; exit 1; }; \
+    echo "JCAST switched to GTF-only canonical (offline)"
+
+# ---------- CPAT (coding potential; paper threshold Coding_prob >= 0.364) ----------
+# The source package contains Human_logitModel.RData / Human_Hexamer.tsv, installed to a
+# fixed path as well.
+# Running it needs R (r41 env) on PATH to load the RData, so r41/bin is prepended to PATH.
+ARG CPAT_ZIP=${TOOLS_DIR}/cpat-3.0.5.zip
+COPY ${CPAT_ZIP} /tmp/cpat.zip
+RUN set -eux; \
+    cd /tmp && unzip -q cpat.zip && cd cpat-3.0.5; \
+    "${CONDA_DIR}/envs/py3/bin/pip" install --no-cache-dir .; \
+    mkdir -p /opt/software/CPAT; \
+    cp prebuilt_models/Human_logitModel.RData prebuilt_models/Human_Hexamer.tsv /opt/software/CPAT/; \
+    cd /tmp && rm -rf cpat.zip cpat-3.0.5; \
+    printf '%s\n' '#!/usr/bin/env bash' \
+      '# CPAT wrapper: make sure r41 R is on PATH (needed to load Human_logitModel.RData)' \
+      'export PATH=/opt/conda/envs/r41/bin:/opt/conda/envs/py3/bin:$PATH' \
+      'exec /opt/conda/envs/py3/bin/cpat "$@"' > /usr/local/bin/cpat_run; \
+    chmod +x /usr/local/bin/cpat_run; \
+    cpat_run --help > /dev/null; \
+    test -s /opt/software/CPAT/Human_logitModel.RData; \
+    echo "CPAT OK"
+
+# ---------- IRESfinder (py2.7 + sklearn 0.20.4 + perl) ----------
+# IRESfinder requires Python 2.7 and needs a py27 sklearn, which the py27 env lacks by default.
+# Its temp files use relative paths (tmp_features.txt) and need a writable cwd, so the
+# wrapper first cds into a temp directory.
+ARG IRESFINDER_DIR=${TOOLS_DIR}/IRESfinder
+COPY ${IRESFINDER_DIR}/ /opt/software/IRESfinder/
+RUN set -eux; \
+    "${CONDA_DIR}/bin/mamba" install -y -p "${CONDA_DIR}/envs/py27" \
+      -c conda-forge scikit-learn=0.20.4; \
+    "${CONDA_DIR}/bin/conda" clean -afy; \
+    "${CONDA_DIR}/envs/py27/bin/python2.7" -c 'import sklearn; print("py27 sklearn", sklearn.__version__)'; \
+    command -v perl; \
+    printf '%s\n' '#!/usr/bin/env bash' \
+      '# IRESfinder wrapper: py2.7, run in a writable temp dir (it uses relative temp files internally)' \
+      'set -eu' \
+      'WORK=$(mktemp -d)' \
+      'trap "rm -rf $WORK" EXIT' \
+      'cp -r /opt/software/IRESfinder/* "$WORK"/' \
+      'cd "$WORK"' \
+      'exec /opt/conda/envs/py27/bin/python2.7 "$WORK/IRESfinder.py" "$@"' > /usr/local/bin/iresfinder_run; \
+    chmod +x /usr/local/bin/iresfinder_run; \
+    echo "IRESfinder OK"
+
+# ---------- The four circRNA tools (paper rule: circRNA_finder required + at least 1 other tool) ----------
+# find_circ 1.2 -- **Python 2 only** (print statements, optparse); needs py27 + pysam
+ARG FIND_CIRC_ZIP=${TOOLS_DIR}/find_circ-v1.2.zip
+COPY ${FIND_CIRC_ZIP} /tmp/find_circ.zip
+# CIRI2 2.0.6 -- a Perl script
+ARG CIRI2_ZIP=${TOOLS_DIR}/CIRI_v2.0.6.zip
+COPY ${CIRI2_ZIP} /tmp/ciri2.zip
+# circRNA_finder -- a Perl script (postProcessStarAlignment.pl and friends)
+ARG CIRCRNA_FINDER_DIR=${TOOLS_DIR}/circRNA_finder
+COPY ${CIRCRNA_FINDER_DIR}/ /opt/software/circRNA_finder/
+
+RUN set -eux; \
+    cd /tmp && unzip -q find_circ.zip && unzip -q ciri2.zip; \
+    mv find_circ-1.2 /opt/software/; \
+    mv CIRI_v2.0.6 /opt/software/; \
+    rm -rf /tmp/find_circ.zip /tmp/ciri2.zip /opt/software/CIRI_v2.0.6/__MACOSX; \
+    # py27 needs pysam (a find_circ dependency); there are no py27 builds from 0.16 on
+    "${CONDA_DIR}/bin/mamba" install -y -p "${CONDA_DIR}/envs/py27" \
+      -c conda-forge -c bioconda "pysam<0.16"; \
+    "${CONDA_DIR}/bin/conda" clean -afy; \
+    "${CONDA_DIR}/envs/py27/bin/python2.7" -c 'import pysam; print("py27 pysam", pysam.__version__)'; \
+    # CIRCexplorer2 comes from PyPI
+    "${CONDA_DIR}/envs/py3/bin/pip" install --no-cache-dir CIRCexplorer2; \
+    # CIRCexplorer2 annotate's -r needs **refFlat (16-column UCSC)**, which is neither GTF
+    # nor genePred / genePredExt: parser.py:74-81 uses split()[9]/[10] as the exon
+    # start/end, which exactly matches refFlat's exonStarts/exonEnds columns. Feeding it
+# other formats gives:
+    #   GTF              -> ValueError: invalid literal for int(): '(Ensembl'
+    #   15-col genePredExt -> a silent "Annotated 0 fusion junctions!"
+    #   10-col genePred    -> IndexError: list index out of range
+    # So first convert to 15 columns with UCSC gtfToGenePred -genePredExt (geneName is in
+# **column 12**),
+    # then assemble refFlat. The tool goes into its **own env /opt/ucsc**: it depends on
+# libssl.so.1.0.0,
+    # and the py3 env pins python=3.10, so adding openssl=1.0 to py3 makes the solver
+# conflict and rolls back the whole transaction
+    # (it looks like the package "disappears right after being installed").
+    "${CONDA_DIR}/bin/conda" create -y -p /opt/ucsc -c bioconda -c conda-forge \
+      ucsc-gtftogenepred; \
+    # Wrapper script: a single entry point so callers need not care about py2/py3 or paths
+    printf '%s\n' '#!/usr/bin/env bash' \
+      'exec /opt/conda/envs/py27/bin/python2.7 /opt/software/find_circ-1.2/find_circ.py "$@"' > /usr/local/bin/find_circ_run; \
+    chmod +x /usr/local/bin/find_circ_run; \
+    # Self-test: every tool must really start (checking that files exist is not enough)
+    /opt/conda/envs/py27/bin/python2.7 /opt/software/find_circ-1.2/find_circ.py --help > /dev/null; \
+    echo "find_circ OK"; \
+    perl -c /opt/software/CIRI_v2.0.6/CIRI2.pl; \
+    echo "CIRI2 OK"; \
+    perl -c /opt/software/circRNA_finder/postProcessStarAlignment.pl; \
+    echo "circRNA_finder OK"; \
+    "${CONDA_DIR}/envs/py3/bin/CIRCexplorer2" --version 2>&1 | grep -q "[0-9]" || { echo "[ERR] CIRCexplorer2 unavailable"; exit 1; }; \
+    echo "CIRCexplorer2 OK"; \
+    /opt/ucsc/bin/gtfToGenePred 2>&1 | grep -q "convert a GTF" || { echo "[ERR] gtfToGenePred unavailable"; exit 1; }; \
+    echo "gtfToGenePred OK"
+
+# ---------- stage5: the torch stack for DeepTAP / TABR-BERT ----------
+# DeepTAP's requirements pin torch==1.9.1 / pytorch-lightning==1.4.8, but py3.10
+# has no 1.9.x wheel (conda/pypi only go back to 1.11+). DeepTAP only runs inference and
+# its predict path has no Trainer, so torch 2.1.2 + PL 2.1.4 work fine;
+# verified to torch.load its checkpoint and reproduce the official demo scores.
+# The wheel is local: the mirror only gives ~12 KB/s for a 177 MB package (see the
+# network section of PROGRESS).
+ARG TORCH_WHEEL=${TOOLS_DIR}/pytorch/torch-2.1.2+cpu-cp310-cp310-linux_x86_64.whl
+COPY ${TORCH_WHEEL} /tmp/
+RUN set -eux; \
+    "${CONDA_DIR}/envs/py3/bin/pip" install --no-cache-dir \
+      /tmp/torch-2.1.2+cpu-cp310-cp310-linux_x86_64.whl \
+      "pytorch-lightning==2.1.4" mhcnames scikit-learn; \
+    rm -f /tmp/torch-2.1.2+cpu-cp310-cp310-linux_x86_64.whl; \
+    "${CONDA_DIR}/envs/py3/bin/python" -c \
+      'import torch, pytorch_lightning as pl, sklearn, mhcnames; \
+print("torch", torch.__version__, "| lightning", pl.__version__)'
+
+# ---------- Version self-check (any failure fails the build, no error swallowing) ----------
+RUN set -eux; \
+    ${CONDA_DIR}/envs/py3/bin/python -c 'import sys; print("py3:", sys.version.split()[0])'; \
+    ${CONDA_DIR}/envs/py3/bin/STAR --version; \
+    ${CONDA_DIR}/envs/py3/bin/samtools --version | head -1; \
+    ${CONDA_DIR}/envs/py3/bin/bowtie2 --version | head -1; \
+    ${CONDA_DIR}/envs/py27/bin/python2.7 -V; \
+    ${CONDA_DIR}/envs/r41/bin/R --version | head -1; \
+    ${CONDA_DIR}/envs/py27/bin/python2.7 ${CONDA_DIR}/envs/py27/bin/rmats.py --version; \
+    R_VER=$(${CONDA_DIR}/envs/r41/bin/R --version | head -1 | sed -E 's/^R version ([0-9]+\.[0-9]+).*/\1/'); \
+    test "$R_VER" = "4.1" || { echo "R version was upgraded unexpectedly: $R_VER"; exit 1; }; \
+    echo "R version pinned OK: $R_VER"
+
+# ---------- ORFfinder (official NCBI binary; prefer the file in the refs volume) ----------
+ARG ORFFINDER_URL=https://ftp.ncbi.nlm.nih.gov/genomes/TOOLS/ORFfinder/linux-i64/ORFfinder.gz
+ARG ORFFINDER_LOCAL=${TOOLS_DIR}/ORFfinder/ORFfinder.gz
+COPY ${ORFFINDER_LOCAL} /tmp/ORFfinder.gz
+RUN set -eux; \
+    mkdir -p /opt/bio; \
+    if [ ! -s /tmp/ORFfinder.gz ]; then \
+      echo "[warn] local ORFfinder missing, falling back to an NCBI download (very slow)"; \
+      curl -fsSL --retry 3 --retry-delay 5 --speed-limit 1024 --speed-time 120 \
+        -o /tmp/ORFfinder.gz "${ORFFINDER_URL}"; \
+    fi; \
+    gunzip -c /tmp/ORFfinder.gz > /opt/bio/ORFfinder; \
+    chmod +x /opt/bio/ORFfinder; \
+    rm -f /tmp/ORFfinder.gz; \
+    ldd /opt/bio/ORFfinder | tee /tmp/ldd.txt; \
+    if grep -q 'not found' /tmp/ldd.txt; then echo "ORFfinder is missing shared libraries"; exit 1; fi; \
+    /opt/bio/ORFfinder -h 2>&1 | head -2
+
+ENV PATH=/opt/bio:${PATH}
+
+# ---------- CPC2 (the 2.0 packaged build, needs python3; libsvm must be compiled first) ----------
+# The official site cpc2.cbi.pku.edu.cn is unreachable, so EI-CoreBioinformatics/CPC2 is
+# used instead ("Verbatim Copy of CPC 2.0").
+# Difference from upstream: upstream runs CPC2.py with python2.7, this image uses
+# python3 (same cpc2.model, same 8-column TSV output).
+# Note: the package directory at the repo root is also named CPC2, so it is dropped
+# straight into /opt/software to keep the original structure.
+ARG CPC2_LOCAL=${TOOLS_DIR}/CPC2
+COPY ${CPC2_LOCAL}/ /opt/software/
+RUN set -eux; \
+    test -f /opt/software/CPC2/__init__.py; \
+    cd /opt/software/CPC2/libs/libsvm/libsvm-3.18; \
+    make; \
+    test -x svm-scale && test -x svm-predict; \
+    /opt/conda/envs/py3/bin/python -c 'import Bio, numpy; print("biopython", Bio.__version__, "numpy", numpy.__version__)'
+
+# The upstream script runs `python2.7 <path>/CPC2.py -i in.fa -o out.txt`.
+# This wrapper keeps the same signature so the upstream call style still works (it uses
+# py3's `from CPC2 import main` internally).
+COPY scripts/CPC2.py /opt/software/CPC2-bin/CPC2.py
+RUN set -eux; \
+    chmod +x /opt/software/CPC2-bin/CPC2.py; \
+    /opt/software/CPC2-bin/CPC2.py -i /opt/software/CPC2/data/example.fa -o /tmp/cpc2_selftest.txt; \
+    head -3 /tmp/cpc2_selftest.txt; \
+    NF=$(head -1 /tmp/cpc2_selftest.txt | awk -F'\t' '{print NF}'); \
+    test "$NF" = "8" || { echo "CPC2 produced an unexpected column count: $NF"; exit 1; }; \
+    echo "CPC2 wrapper OK (8-col TSV)"
+
+ENV CPC2_HOME=/opt/software \
+    PYTHONPATH=/opt/software \
+    PATH=/opt/software/CPC2-bin:${PATH}
+
+# ---------- Directory conventions (mounted as volumes at run time) ----------
+ENV REF_ROOT=/refs \
+    DATA_ROOT=/data \
+    WORK_ROOT=/work \
+    SOFTWARE_ROOT=/opt/software
+RUN mkdir -p ${REF_ROOT} ${DATA_ROOT} ${WORK_ROOT} ${SOFTWARE_ROOT}
+
+WORKDIR ${WORK_ROOT}
+CMD ["/bin/bash"]
