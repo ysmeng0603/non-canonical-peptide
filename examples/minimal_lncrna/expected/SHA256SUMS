@@ -1,0 +1,7 @@
+# Hashes for the large full-scale files (the peptide list stays out of the repo;
+# a matching hash is equivalent to a byte-for-byte match).
+# Three columns: hash <two spaces> line-count <two spaces> filename -- the --check
+# mode of run_*.sh needs the line count to tell a PEP_LIMIT truncation apart from a
+# genuine content change. Switching to the canonical two-column form breaks parsing.
+5ca056763ae5ecfadae6ad1014b060e0bfb029b52b97ffff9492930c2c377318  11780  input.fasta
+46161933ecd42b788cd23edf4ad8ed1fbeedeb302273e3994612486d1fcb0c44  78368  peptides.txt
